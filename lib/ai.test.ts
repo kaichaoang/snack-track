@@ -23,7 +23,7 @@ test("unknown basis/confidence fall back safely", () => {
   assert.equal(e.items[0].nutrients.calories, 0);
 });
 
-import { claudePrompt, parseClaudeReply } from "./ai.ts";
+import { claudePrompt, parseAnyReply, parseClaudeReply } from "./ai.ts";
 
 test("Claude prompt includes the description and the JSON shape", () => {
   const p = claudePrompt("  fish soup, less rice ");
@@ -60,4 +60,20 @@ test("prompt carries the logging time; items keep their dish", () => {
   assert.match(claudePrompt("fish soup", new Date(2026, 9, 27, 12, 59)), /27 October/);
   const e = parseClaudeReply('{"items":[{"name":"Fish","dish":"Grouper fish soup","meal":"lunch","calories":150},{"name":"Yogurt","dish":" Yole ","meal":"snack","calories":200},{"name":"x","dish":"","calories":1}]}');
   assert.deepEqual(e.items.map((i) => i.dish), ["Grouper fish soup", "Yole", undefined]);
+});
+
+import { repairJson } from "./ai.ts";
+
+test("a reply missing a closing brace still parses", () => {
+  // Real reply: "feedback" was never closed, so the outer object is short a "}".
+  const reply = '{"mealName": "Indian buffet", "items": [{"name": "Naan", "dish": "Naan", "meal": "lunch", "calories": 280, "sodiumMg": 500}], "feedback": {"good": ["Fish is lean"], "bad": [{"issue": "High sodium", "cause": "the naan"}], "mealFeedback": {}}';
+  const e = parseAnyReply(reply);
+  assert.equal(e.kind, "food");
+  assert.equal(e.estimate.items[0].nutrients.calories, 280);
+  assert.deepEqual((e.estimate as { feedback?: unknown }).feedback, { good: ["Fish is lean"], bad: [{ issue: "High sodium", cause: "the naan" }] });
+});
+
+test("repairJson fixes stray closers, trailing commas and non-breaking spaces", () => {
+  assert.deepEqual(JSON.parse(repairJson('{"a": [1, 2,], "b": {"c": "x}"}}}')), { a: [1, 2], b: { c: "x}" } });
+  assert.deepEqual(JSON.parse(repairJson('{"a": 1, "b": [{"c": 2}')), { a: 1, b: [{ c: 2 }] });
 });

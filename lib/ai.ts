@@ -84,8 +84,9 @@ export function parseEstimate(raw: unknown): Omit<AiEstimate, "sources"> {
   if (items.length === 0) throw new Error("Couldn't identify any food. Add more detail.");
   const confidence = r.confidence === "high" || r.confidence === "low" ? r.confidence : "medium";
   const mealFeedback: Partial<Record<MealSlot, Feedback>> = {};
-  if (r.mealFeedback && typeof r.mealFeedback === "object") {
-    for (const [k, v] of Object.entries(r.mealFeedback as Record<string, unknown>)) {
+  const rawMealFeedback = r.mealFeedback ?? (r.feedback as Record<string, unknown> | undefined)?.mealFeedback;
+  if (rawMealFeedback && typeof rawMealFeedback === "object") {
+    for (const [k, v] of Object.entries(rawMealFeedback as Record<string, unknown>)) {
       const slot = k.toLowerCase() as MealSlot;
       const fb = parseFeedback(v);
       if (MEALS.includes(slot) && fb) mealFeedback[slot] = fb;
@@ -165,6 +166,40 @@ export function claudeUrl(prompt: string): string {
 }
 
 /** JSON objects found in a pasted reply, last first (code fences optional, smart quotes ok). */
+/**
+ * Fixes slips chatbots and phone keyboards make in JSON: unbalanced brackets
+ * (a missing or extra "}" or "]"), trailing commas and non-breaking spaces.
+ */
+export function repairJson(s: string): string {
+  let out = "";
+  const stack: string[] = [];
+  let inString = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (inString) {
+      out += c;
+      if (c === "\\") out += s[++i] ?? "";
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') inString = true;
+    else if (c === "{" || c === "[") stack.push(c === "{" ? "}" : "]");
+    else if (c === "}" || c === "]") {
+      if (!stack.includes(c)) continue; // stray closer
+      while (stack.length && stack[stack.length - 1] !== c) out += stack.pop(); // close what was left open
+      stack.pop();
+      out = out.replace(/,\s*$/, "");
+    } else if (c === "\u00a0") {
+      out += " ";
+      continue;
+    }
+    out += c;
+  }
+  out = out.replace(/,\s*$/, "");
+  while (stack.length) out += stack.pop();
+  return out;
+}
+
 function jsonObjects(reply: string): unknown[] {
   const text = reply.replace(/[“”]/g, '"').replace(/[‘’]/g, "'");
   const fenced = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)].map((m) => m[1]);
@@ -174,10 +209,14 @@ function jsonObjects(reply: string): unknown[] {
     const start = c.indexOf("{");
     const end = c.lastIndexOf("}");
     if (start < 0 || end <= start) continue;
-    try {
-      out.push(JSON.parse(c.slice(start, end + 1)));
-    } catch {
-      // not JSON; try the next block
+    const block = c.slice(start, end + 1);
+    for (const attempt of [block, repairJson(block)]) {
+      try {
+        out.push(JSON.parse(attempt));
+        break;
+      } catch {
+        // not JSON (even repaired); try the next block
+      }
     }
   }
   return out;
