@@ -68,12 +68,22 @@ test("a reply missing a closing brace still parses", () => {
   // Real reply: "feedback" was never closed, so the outer object is short a "}".
   const reply = '{"mealName": "Indian buffet", "items": [{"name": "Naan", "dish": "Naan", "meal": "lunch", "calories": 280, "sodiumMg": 500}], "feedback": {"good": ["Fish is lean"], "bad": [{"issue": "High sodium", "cause": "the naan"}], "mealFeedback": {}}';
   const e = parseAnyReply(reply);
-  assert.equal(e.kind, "food");
-  assert.equal(e.estimate.items[0].nutrients.calories, 280);
-  assert.deepEqual((e.estimate as { feedback?: unknown }).feedback, { good: ["Fish is lean"], bad: [{ issue: "High sodium", cause: "the naan" }] });
+  assert.equal(e.items[0].nutrients.calories, 280);
+  assert.deepEqual(e.feedback, { good: ["Fish is lean"], bad: [{ issue: "High sodium", cause: "the naan" }] });
 });
 
 test("repairJson fixes stray closers, trailing commas and non-breaking spaces", () => {
   assert.deepEqual(JSON.parse(repairJson('{"a": [1, 2,], "b": {"c": "x}"}}}')), { a: [1, 2], b: { c: "x}" } });
   assert.deepEqual(JSON.parse(repairJson('{"a": 1, "b": [{"c": 2}')), { a: 1, b: [{ c: 2 }] });
+});
+
+test("one reply carries food and exercise together", () => {
+  const p = claudePrompt("chicken rice, then 45 min badminton", new Date(2026, 11, 12, 20, 0), 74.6);
+  assert.match(p, /75 kg/);
+  assert.match(p, /"exercises": \[/);
+  // Claude left the unused template rows blank.
+  const e = parseAnyReply('```json\n{"mealName":"Dinner","items":[{"name":"Chicken rice","meal":"dinner","calories":700},{"name":"","calories":0}],"exercises":[{"name":"Badminton","duration":"45 min","calories":250},{"name":"","duration":"","calories":0}]}\n```');
+  assert.deepEqual(e.items.map((i) => i.name), ["Chicken rice"]);
+  assert.deepEqual(e.exercises, [{ name: "Badminton", duration: "45 min", calories: 250 }]);
+  assert.throws(() => parseAnyReply('{"items":[],"exercises":[]}'), /Couldn't find/);
 });

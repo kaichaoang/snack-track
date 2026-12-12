@@ -17,18 +17,19 @@ const entries = [
 ];
 
 test("empty query lists recent items, repeats merged", () => {
-  const r = searchHistory(entries, "");
+  const r = searchHistory(entries, "", "food");
   assert.deepEqual(r.map((x) => x.entry.id), ["4", "3", "2"]);
   assert.equal(r[1].count, 2);
 });
 
 test("every word must match, in any order and case", () => {
-  assert.deepEqual(searchHistory(entries, "soup FISH").map((x) => x.entry.id), ["3"]);
+  assert.deepEqual(searchHistory(entries, "soup FISH", "food").map((x) => x.entry.id), ["3"]);
   assert.deepEqual(searchHistory(entries, "fish").map((x) => x.entry.id), ["4", "3"]);
   assert.deepEqual(searchHistory(entries, "laksa"), []);
 });
 
 test("exercise is searched separately", () => {
   assert.deepEqual(searchHistory(entries, "run", "exercise").map((x) => x.entry.id), ["5"]);
-  assert.deepEqual(searchHistory(entries, "run"), []);
+  assert.deepEqual(searchHistory(entries, "run", "food"), []);
+  assert.deepEqual(searchHistory(entries, "").map((x) => x.entry.id), ["5", "4", "3", "2"]);
 });

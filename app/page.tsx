@@ -39,7 +39,6 @@ export default function Home() {
   const syncStatus = useSyncStatus();
   const [tab, setTab] = useState<Tab>("today");
   const [date, setDate] = useState(localDateKey());
-  const [addMode, setAddMode] = useState<"food" | "exercise">("food");
   // Bumped on every tap of + so it always opens a fresh Add screen.
   const [addKey, setAddKey] = useState(0);
   const [mounted, setMounted] = useState(false);
@@ -120,8 +119,8 @@ export default function Home() {
           t={t}
           onDelete={removeEntry}
           onUpdate={updateEntry}
-          onAdd={(mode = "food") => {
-            setAddMode(mode);
+          onAdd={() => {
+            setAddKey((n) => n + 1);
             setTab("add");
           }}
         />
@@ -129,8 +128,7 @@ export default function Home() {
 
       {tab === "add" && (
         <AddFood
-          key={`${addMode}-${addKey}`}
-          initialMode={addMode}
+          key={addKey}
           date={date}
           entries={entries}
           weightKg={profile.weightKg}
@@ -234,10 +232,7 @@ export default function Home() {
               aria-label={LABELS[k]}
               aria-current={tab === k ? "page" : undefined}
               onClick={() => {
-                if (k === "add") {
-                  setAddMode("food");
-                  setAddKey((n) => n + 1);
-                }
+                if (k === "add") setAddKey((n) => n + 1);
                 setTab(k);
               }}
             >

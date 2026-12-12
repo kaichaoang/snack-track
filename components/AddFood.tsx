@@ -3,8 +3,9 @@
 import { useRef, useState } from "react";
 import { EMPTY_NUTRIENTS, scaleNutrients, sumNutrients, type Nutrients } from "@/lib/nutrition";
 import { defaultMealSlot, MEAL_SLOTS, newId, type FoodEntry, type MealSlot, type Source } from "@/lib/store";
-import { claudePrompt, claudeUrl, estimateExercise, estimateMeal, parseAnyReply, type AiEstimate, type AiItem, type Feedback } from "@/lib/ai";
-import { exercisePrompt, quickExercise, type ExerciseItem } from "@/lib/exercise";
+import { claudePrompt, claudeUrl, estimateMeal, parseAnyReply, type AiEstimate, type AiItem, type Feedback } from "@/lib/ai";
+import { quickExercise, type ExerciseItem } from "@/lib/exercise";
+import { IconButton } from "./Icons";
 import { FeedbackView } from "./FeedbackView";
 import { useAiEnabled, useSession } from "@/lib/sync";
 import { resizeImage } from "@/lib/image";
@@ -33,7 +34,26 @@ interface Review {
   notes?: string;
   feedback?: Feedback;
   mealFeedback?: Partial<Record<MealSlot, Feedback>>;
+  /** Exercise logged together with the food (calories burned, netted off the day). */
+  exercises?: ExerciseItem[];
 }
+
+/** An AI or pasted estimate (food, exercise or both) as a review. */
+function reviewFrom(e: Omit<AiEstimate, "sources"> & { sources?: Source[] }, name: string): Review {
+  return {
+    origin: "ai",
+    sources: e.sources ?? [],
+    notes: e.notes,
+    feedback: e.feedback,
+    mealFeedback: e.mealFeedback,
+    combineAs: name,
+    drafts: e.items.map((i) => draft(i.name, i.portion, i.nutrients, i.meal, i.dish)),
+    exercises: e.exercises,
+  };
+}
+
+const blankExercise = (): ExerciseItem => ({ name: "", duration: "", calories: 0 });
+const isLoggable = (x: ExerciseItem) => !!x.name.trim() && x.calories > 0;
 
 // The quick (non-AI) estimate uses typical values; nudge it up so it errs high.
 const QUICK_ESTIMATE_BUFFER = 1.15;
@@ -67,69 +87,48 @@ export function AddFood({
   date,
   entries,
   weightKg,
-  initialMode = "food",
   onSave,
   onCancel,
 }: {
   date: string;
   entries: FoodEntry[];
   weightKg: number;
-  initialMode?: "food" | "exercise";
   onSave: (e: FoodEntry[]) => void;
   onCancel: () => void;
 }) {
-  const [mode, setMode] = useState<"food" | "exercise">(initialMode);
   const [text, setText] = useState("");
-  const [exText, setExText] = useState("");
   const [meal, setMeal] = useState<MealSlot>(defaultMealSlot());
   const [review, setReview] = useState<Review | null>(null);
-  const [exReview, setExReview] = useState<ExReview | null>(null);
   const [multiplier, setMultiplier] = useState(1);
 
-  function saveExercise() {
-    if (!exReview) return;
-    const now = Date.now();
-    onSave(
-      exReview.items
-        .filter((x) => x.name.trim() && x.calories > 0)
-        .map((x, i) => ({
-          id: newId(),
-          date,
-          createdAt: now + i,
-          meal: "snack" as MealSlot,
-          kind: "exercise" as const,
-          name: x.name.trim(),
-          portion: x.duration,
-          nutrients: { ...EMPTY_NUTRIENTS, calories: x.calories },
-          origin: exReview.origin,
-        })),
-    );
-  }
-
-  const fromPaste = (r: ReturnType<typeof parseAnyReply>) => {
-    if (r.kind === "exercise") {
-      setMode("exercise");
-      setExReview({ origin: "ai", notes: r.estimate.notes, items: r.estimate.items });
-      return;
-    }
-    const e = r.estimate;
-    setMode("food");
-    setReview({
-      origin: "ai",
-      sources: [],
-      notes: e.notes,
-      feedback: e.feedback,
-      mealFeedback: e.mealFeedback,
-      combineAs: text.trim() || e.mealName,
-      drafts: e.items.map((i) => draft(i.name, i.portion, i.nutrients, i.meal, i.dish)),
-    });
+  const fromPaste = (e: ReturnType<typeof parseAnyReply>) => {
+    setMultiplier(1);
+    setReview(reviewFrom(e, text.trim() || e.mealName));
   };
+
+  function exerciseEntries(r: Review, start: number): FoodEntry[] {
+    return (r.exercises ?? []).filter(isLoggable).map((x, i) => ({
+      id: newId(),
+      date,
+      createdAt: start + i,
+      meal: "snack" as MealSlot,
+      kind: "exercise" as const,
+      name: x.name.trim(),
+      portion: x.duration,
+      nutrients: { ...EMPTY_NUTRIENTS, calories: x.calories },
+      origin: r.origin,
+    }));
+  }
 
   function save() {
     if (!review) return;
     const now = Date.now();
     const included = review.drafts.filter((d) => d.include);
-    if (included.length === 0) return;
+    const foods = included.length === 0 ? [] : foodEntries(review, included, now);
+    onSave([...foods, ...exerciseEntries(review, now + foods.length)]);
+  }
+
+  function foodEntries(review: Review, included: Draft[], now: number): FoodEntry[] {
     if (review.combineAs) {
       // One entry per dish, under its meal: "fish soup with less rice, then Yole"
       // becomes two entries. Parts without a dish are grouped per meal.
@@ -142,8 +141,7 @@ export function AddFood({
       }
       const ordered = [...groups.values()].sort((a, b) => MEAL_SLOTS.indexOf(a.slot) - MEAL_SLOTS.indexOf(b.slot));
       const feedbackGiven = new Set<MealSlot>();
-      onSave(
-        ordered.map((g, i) => {
+      return ordered.map((g, i) => {
           const names = g.parts.map((d) => d.name.split(" (")[0]).join(", ");
           // Feedback goes on the first entry of each meal so it isn't repeated.
           const fb = feedbackGiven.has(g.slot)
@@ -162,12 +160,9 @@ export function AddFood({
             sources: review.sources.length ? review.sources : undefined,
             feedback: fb,
           };
-        }),
-      );
-      return;
+        });
     }
-    onSave(
-      included.map((d, i) => ({
+    return included.map((d, i) => ({
         id: newId(),
         date,
         createdAt: now + i,
@@ -177,13 +172,16 @@ export function AddFood({
         nutrients: scaleNutrients(d.nutrients, multiplier),
         origin: review.origin,
         sources: review.sources.length ? review.sources : undefined,
-      })),
-    );
+      }));
   }
 
   function relog(e: FoodEntry) {
     setMultiplier(1);
-    setReview({ origin: e.origin, sources: e.sources ?? [], drafts: [draft(e.name, e.portion, e.nutrients)] });
+    setReview(
+      e.kind === "exercise"
+        ? { origin: e.origin, sources: [], drafts: [], exercises: [{ name: e.name, duration: e.portion, calories: Math.round(e.nutrients.calories) }] }
+        : { origin: e.origin, sources: e.sources ?? [], drafts: [draft(e.name, e.portion, e.nutrients)] },
+    );
   }
 
   return (
@@ -193,52 +191,21 @@ export function AddFood({
         <button className="ghost" onClick={onCancel}>Cancel</button>
       </div>
 
-      {!review && !exReview && (
+      {!review && (
         <>
-          <div className="seg" role="group" aria-label="Food or exercise" style={{ marginBottom: 12 }}>
-            <button aria-pressed={mode === "food"} onClick={() => setMode("food")}>🍽 Food</button>
-            <button aria-pressed={mode === "exercise"} onClick={() => setMode("exercise")}>🏃 Exercise</button>
+          <DescribePanel text={text} setText={setText} weightKg={weightKg} onUse={setReview} />
+          <AskClaudeLink prompt={claudePrompt(text, undefined, weightKg)} />
+          <PasteReply onParsed={fromPaste} />
+          <div className="row" style={{ marginBottom: 12 }}>
+            <button className="grow" onClick={() => setReview({ origin: "manual", sources: [], drafts: [draft("", "1 serving", EMPTY_NUTRIENTS)] })}>
+              ✏️ Food
+            </button>
+            <button className="grow" onClick={() => setReview({ origin: "manual", sources: [], drafts: [], exercises: [blankExercise()] })}>
+              ✏️ Exercise
+            </button>
           </div>
-          {mode === "food" ? (
-            <>
-              <DescribePanel text={text} setText={setText} onUse={setReview} />
-              <AskClaudeLink prompt={claudePrompt(text)} />
-              <PasteReply onParsed={fromPaste} />
-              <button
-                className="block"
-                style={{ marginBottom: 12 }}
-                onClick={() => setReview({ origin: "manual", sources: [], drafts: [draft("", "1 serving", EMPTY_NUTRIENTS)] })}
-              >
-                ✏️ Log manually
-              </button>
-              <PastPanel entries={entries} kind="food" onPick={relog} />
-            </>
-          ) : (
-            <>
-              <ExercisePanel text={exText} setText={setExText} weightKg={weightKg} onUse={setExReview} />
-              <AskClaudeLink prompt={exercisePrompt(exText, weightKg)} />
-              <PasteReply onParsed={fromPaste} />
-              <button
-                className="block"
-                style={{ marginBottom: 12 }}
-                onClick={() => setExReview({ origin: "manual", notes: "", items: [{ name: "", duration: "", calories: 0 }] })}
-              >
-                ✏️ Log manually
-              </button>
-              <PastPanel
-                entries={entries}
-                kind="exercise"
-                onPick={(e) =>
-                  setExReview({ origin: e.origin, notes: "", items: [{ name: e.name, duration: e.portion, calories: Math.round(e.nutrients.calories) }] })
-                }
-              />
-            </>
-          )}
+          <PastPanel entries={entries} onPick={relog} />
         </>
-      )}
-
-      {exReview && (
-        <ExerciseReviewPanel review={exReview} setReview={setExReview} onBack={() => setExReview(null)} onSave={saveExercise} />
       )}
 
       {review && (
@@ -257,21 +224,20 @@ export function AddFood({
   );
 }
 
-/** Distinct foods logged before, most recent first, for one-tap re-logging. */
 /** Everything logged before, searchable; tap one to log it again. */
-function PastPanel({ entries, kind, onPick }: { entries: FoodEntry[]; kind: "food" | "exercise"; onPick: (e: FoodEntry) => void }) {
+function PastPanel({ entries, onPick }: { entries: FoodEntry[]; onPick: (e: FoodEntry) => void }) {
   const [query, setQuery] = useState("");
   const [shown, setShown] = useState(8);
-  const all = searchHistory(entries, query, kind);
+  const all = searchHistory(entries, query);
   if (all.length === 0 && !query) return null;
   const items = all.slice(0, shown);
   return (
     <section className="card stack">
-      <h2 style={{ margin: 0 }}>{kind === "food" ? "Log again" : "Do again"}</h2>
+      <h2 style={{ margin: 0 }}>Log again</h2>
       <input
         type="search"
         value={query}
-        placeholder={kind === "food" ? "Search what you've logged before" : "Search past exercise"}
+        placeholder="Search food or exercise you've logged"
         onChange={(e) => {
           setQuery(e.target.value);
           setShown(8);
@@ -285,7 +251,7 @@ function PastPanel({ entries, kind, onPick }: { entries: FoodEntry[]; kind: "foo
               <span className="grow" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                 {e.name}
               </span>
-              <b className="num">{kind === "exercise" ? "−" : ""}{Math.round(e.nutrients.calories)}</b>
+              <b className="num">{e.kind === "exercise" ? `🏃 −` : ""}{Math.round(e.nutrients.calories)}</b>
             </div>
             <div className="small muted" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               {[e.portion, `last ${fullDate(e.date)}`, count > 1 ? `${count}×` : ""].filter(Boolean).join(" · ")}
@@ -370,13 +336,44 @@ function PasteReply({ onParsed }: { onParsed: (r: ReturnType<typeof parseAnyRepl
   );
 }
 
-interface ExReview {
-  origin: FoodEntry["origin"];
-  notes: string;
-  items: ExerciseItem[];
+/** Editable list of activities with duration and kcal burned. */
+function ExerciseEditor({ items, onChange }: { items: ExerciseItem[]; onChange: (items: ExerciseItem[]) => void }) {
+  const update = (i: number, patch: Partial<ExerciseItem>) => onChange(items.map((x, n) => (n === i ? { ...x, ...patch } : x)));
+  return (
+    <section className="card stack">
+      <h2 style={{ margin: 0 }}>Exercise</h2>
+      {items.map((x, i) => (
+        <div className="item-edit stack" key={i}>
+          <div className="row">
+            <label className="field grow">
+              <span>Activity</span>
+              <input value={x.name} placeholder="e.g. Badminton" onChange={(e) => update(i, { name: e.target.value })} />
+            </label>
+            <IconButton icon="trash" danger label={`Remove ${x.name || "activity"}`} onClick={() => onChange(items.filter((_, n) => n !== i))} />
+          </div>
+          <div className="grid2">
+            <label className="field">
+              <span>Duration</span>
+              <input value={x.duration} placeholder="e.g. 45 min" onChange={(e) => update(i, { duration: e.target.value })} />
+            </label>
+            <label className="field">
+              <span>kcal burned</span>
+              <input type="number" inputMode="numeric" value={x.calories || ""} placeholder="0" onChange={(e) => update(i, { calories: parseFloat(e.target.value) || 0 })} />
+            </label>
+          </div>
+        </div>
+      ))}
+      <button onClick={() => onChange([...items, blankExercise()])}>+ Add another activity</button>
+      <p className="small muted" style={{ margin: 0 }}>
+        Burn is estimated on the low side and counts only what&apos;s above resting, so it&apos;s netted off your day without double-counting.
+      </p>
+    </section>
+  );
 }
 
-function ExercisePanel({
+const BASIS_LABEL: Record<AiItem["basis"], string> = { published: "Official figures", database: "Standard figures", estimate: "Estimate" };
+
+function DescribePanel({
   text,
   setText,
   weightKg,
@@ -385,140 +382,8 @@ function ExercisePanel({
   text: string;
   setText: (s: string) => void;
   weightKg: number;
-  onUse: (r: ExReview) => void;
+  onUse: (r: Review) => void;
 }) {
-  const [session] = useSession();
-  const aiEnabled = useAiEnabled();
-  const canUseAi = !!session && aiEnabled;
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const quick = quickExercise(text, weightKg);
-  const showQuick = !canUseAi || !!error;
-
-  async function askAi() {
-    if (!session) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const e = await estimateExercise(session.token, text, weightKg);
-      onUse({ origin: "ai", notes: e.notes, items: e.items });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Couldn't estimate that. Try again, or log manually.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <section className="card stack">
-      <label className="field">
-        <span>What exercise did you do?</span>
-        <textarea
-          value={text}
-          onChange={(e) => {
-            setText(e.target.value);
-            setError(null);
-          }}
-          placeholder="e.g. 45 min badminton, 20 min brisk walk"
-          className="describe"
-          rows={4}
-        />
-      </label>
-      {canUseAi && (
-        <button className="primary block" disabled={busy || !text.trim()} onClick={askAi}>
-          {busy ? (
-            <>
-              <span className="spinner" /> Estimating…
-            </>
-          ) : (
-            "✨ Estimate"
-          )}
-        </button>
-      )}
-      {error && <div className="error">{error}</div>}
-      {showQuick && quick.length > 0 && (
-        <div>
-          {quick.map((x, i) => (
-            <div className="entry" key={i}>
-              <div className="grow">
-                <div className="name">{x.name}</div>
-                <div className="meta">{x.duration}</div>
-              </div>
-              <span className="kcal">−{x.calories}</span>
-            </div>
-          ))}
-          <button className={canUseAi ? "block" : "primary block"} style={{ marginTop: 8 }} onClick={() => onUse({ origin: "described", notes: "", items: quick })}>
-            {canUseAi ? "Use quick estimate instead" : "Review & log"}
-          </button>
-        </div>
-      )}
-      {showQuick && text.trim() && quick.length === 0 && (
-        <p className="small muted" style={{ margin: 0 }}>Add how long you did it (e.g. &quot;30 min run&quot;), or ask Claude.</p>
-      )}
-      <p className="small muted" style={{ margin: 0 }}>
-        Burn is estimated on the low side and counts only what&apos;s above resting, so it&apos;s netted off your day without
-        double-counting.
-      </p>
-    </section>
-  );
-}
-
-function ExerciseReviewPanel({
-  review,
-  setReview,
-  onBack,
-  onSave,
-}: {
-  review: ExReview;
-  setReview: (r: ExReview) => void;
-  onBack: () => void;
-  onSave: () => void;
-}) {
-  const update = (i: number, patch: Partial<ExerciseItem>) =>
-    setReview({ ...review, items: review.items.map((x, n) => (n === i ? { ...x, ...patch } : x)) });
-  const total = review.items.reduce((s, x) => s + (x.calories || 0), 0);
-  return (
-    <>
-      <section className="card">
-        <div style={{ fontSize: "1.8rem", fontWeight: 700 }} className="num">
-          −{Math.round(total)} <span className="muted small">kcal burned</span>
-        </div>
-        {review.notes && <p className="small" style={{ margin: "6px 0 0" }}>{review.notes}</p>}
-      </section>
-      <section className="card stack">
-        {review.items.map((x, i) => (
-          <div className="item-edit stack" key={i}>
-            <label className="field">
-              <span>Activity</span>
-              <input value={x.name} placeholder="e.g. Badminton" onChange={(e) => update(i, { name: e.target.value })} />
-            </label>
-            <div className="grid2">
-              <label className="field">
-                <span>Duration</span>
-                <input value={x.duration} placeholder="e.g. 45 min" onChange={(e) => update(i, { duration: e.target.value })} />
-              </label>
-              <label className="field">
-                <span>kcal burned</span>
-                <input type="number" inputMode="numeric" value={x.calories || ""} placeholder="0" onChange={(e) => update(i, { calories: parseFloat(e.target.value) || 0 })} />
-              </label>
-            </div>
-          </div>
-        ))}
-        <button onClick={() => setReview({ ...review, items: [...review.items, { name: "", duration: "", calories: 0 }] })}>+ Add another activity</button>
-        <div className="row">
-          <button className="grow" onClick={onBack}>Back</button>
-          <button className="primary grow" disabled={!review.items.some((x) => x.name.trim() && x.calories > 0)} onClick={onSave}>
-            Log it
-          </button>
-        </div>
-      </section>
-    </>
-  );
-}
-
-const BASIS_LABEL: Record<AiItem["basis"], string> = { published: "Official figures", database: "Standard figures", estimate: "Estimate" };
-
-function DescribePanel({ text, setText, onUse }: { text: string; setText: (s: string) => void; onUse: (r: Review) => void }) {
   const [session] = useSession();
   const aiEnabled = useAiEnabled();
   const canUseAi = !!session && aiEnabled;
@@ -530,15 +395,17 @@ function DescribePanel({ text, setText, onUse }: { text: string; setText: (s: st
 
   // Quick estimate: used when AI isn't available on this account, or as a fallback.
   const quick = describeMeal(text).items.map((i) => ({ ...i, nutrients: scaleNutrients(i.nutrients, QUICK_ESTIMATE_BUFFER) }));
+  const quickEx = quickExercise(text, weightKg);
+  const hasQuick = quick.length > 0 || quickEx.length > 0;
   const name = text.trim() || ai?.mealName || "Meal";
-  const showQuick = !canUseAi || (!!error && quick.length > 0);
+  const showQuick = !canUseAi || (!!error && hasQuick);
 
   async function askAi() {
     if (!session) return;
     setBusy(true);
     setError(null);
     try {
-      setAi(await estimateMeal(session.token, text, photo ? { data: photo.data, mimeType: photo.mediaType } : undefined));
+      setAi(await estimateMeal(session.token, text, weightKg, photo ? { data: photo.data, mimeType: photo.mediaType } : undefined));
     } catch (e) {
       setError(e instanceof Error ? e.message : "Couldn't estimate that. Try again, or log manually.");
     } finally {
@@ -547,28 +414,28 @@ function DescribePanel({ text, setText, onUse }: { text: string; setText: (s: st
   }
 
   function useAi() {
-    if (!ai) return;
-    onUse({
-      origin: "ai",
-      sources: ai.sources,
-      notes: ai.notes,
-      feedback: ai.feedback,
-      mealFeedback: ai.mealFeedback,
-      combineAs: name,
-      drafts: ai.items.map((i) => draft(i.name, i.portion, i.nutrients, i.meal, i.dish)),
-    });
+    if (ai) onUse(reviewFrom(ai, name));
   }
 
   function useQuick() {
-    onUse({ origin: "described", sources: [], combineAs: name, drafts: quick.map((i) => draft(i.name, i.amount, i.nutrients)) });
+    onUse({
+      origin: "described",
+      sources: [],
+      combineAs: name,
+      drafts: quick.map((i) => draft(i.name, i.amount, i.nutrients)),
+      exercises: quickEx.length ? quickEx : undefined,
+    });
   }
+
+  const exercises = ai ? ai.exercises ?? [] : showQuick ? quickEx : [];
+  const burned = exercises.reduce((s, x) => s + x.calories, 0);
 
   const total = sumNutrients(ai ? ai.items.map((i) => i.nutrients) : quick.map((i) => i.nutrients));
 
   return (
     <section className="card stack">
       <label className="field">
-        <span>What did you eat?</span>
+        <span>What did you eat or do?</span>
         <textarea
           value={text}
           onChange={(e) => {
@@ -576,7 +443,7 @@ function DescribePanel({ text, setText, onUse }: { text: string; setText: (s: st
             setAi(null);
             setError(null);
           }}
-          placeholder="e.g. grouper fish soup with less rice, a little sauce, some soup"
+          placeholder="e.g. grouper fish soup with less rice, a little sauce, some soup. 45 min badminton"
           className="describe"
           rows={5}
         />
@@ -669,12 +536,32 @@ function DescribePanel({ text, setText, onUse }: { text: string; setText: (s: st
         </div>
       )}
 
-      {(ai || (showQuick && quick.length > 0)) && (
+      {exercises.length > 0 && (
+        <div>
+          {exercises.map((x, i) => (
+            <div className="entry" key={i}>
+              <div className="grow">
+                <div className="name">🏃 {x.name}</div>
+                <div className="meta">{x.duration}</div>
+              </div>
+              <span className="kcal">−{x.calories}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {(ai || (showQuick && hasQuick)) && (
         <div>
           <div className="row between" style={{ borderTop: "1px solid var(--border)", paddingTop: 8 }}>
-            <b>Total</b>
+            <b>{burned > 0 ? "Eaten" : "Total"}</b>
             <b className="num">{Math.round(total.calories)} kcal</b>
           </div>
+          {burned > 0 && (
+            <div className="row between">
+              <b>Net after exercise</b>
+              <b className="num">{Math.round(total.calories - burned)} kcal</b>
+            </div>
+          )}
           <div className="small muted num">
             P {Math.round(total.proteinG)} g · C {Math.round(total.carbsG)} g · F {Math.round(total.fatG)} g
           </div>
@@ -688,7 +575,7 @@ function DescribePanel({ text, setText, onUse }: { text: string; setText: (s: st
         </div>
       )}
       {!ai && showQuick && (
-        <button className={canUseAi ? "block" : "primary block"} disabled={quick.length === 0} onClick={useQuick}>
+        <button className={canUseAi ? "block" : "primary block"} disabled={!hasQuick} onClick={useQuick}>
           {canUseAi ? "Use quick estimate instead" : "Review & log"}
         </button>
       )}
@@ -734,16 +621,34 @@ function ReviewPanel({
   // Each item picks its own meal when the description covered several meals.
   const multiMeal = review.drafts.some((d) => d.meal || d.dish);
   const entryCount = new Set(review.drafts.filter((d) => d.include).map((d) => `${d.meal ?? meal}|${d.dish ?? ""}`)).size;
+  const hasFood = review.drafts.length > 0;
+  const exercises = review.exercises ?? [];
+  const burned = exercises.filter(isLoggable).reduce((s, x) => s + x.calories, 0);
+  const foodOk = review.drafts.some((d) => d.include && (d.name.trim() || d.nutrients.calories > 0));
+  const canLog = foodOk || exercises.some(isLoggable);
 
   return (
     <>
       <section className="card">
-        <div style={{ fontSize: "1.8rem", fontWeight: 700 }} className="num">
-          {Math.round(total.calories)} <span className="muted small">kcal</span>
-        </div>
-        <div className="small muted num">
-          Protein {total.proteinG.toFixed(0)} g · Carbs {total.carbsG.toFixed(0)} g · Fat {total.fatG.toFixed(0)} g · Fibre {total.fiberG.toFixed(0)} g
-        </div>
+        {hasFood ? (
+          <>
+            <div style={{ fontSize: "1.8rem", fontWeight: 700 }} className="num">
+              {Math.round(total.calories)} <span className="muted small">kcal</span>
+            </div>
+            <div className="small muted num">
+              Protein {total.proteinG.toFixed(0)} g · Carbs {total.carbsG.toFixed(0)} g · Fat {total.fatG.toFixed(0)} g · Fibre {total.fiberG.toFixed(0)} g
+            </div>
+          </>
+        ) : (
+          <div style={{ fontSize: "1.8rem", fontWeight: 700 }} className="num">
+            −{Math.round(burned)} <span className="muted small">kcal burned</span>
+          </div>
+        )}
+        {hasFood && burned > 0 && (
+          <div className="small num" style={{ marginTop: 4 }}>
+            Exercise −{Math.round(burned)} · Net {Math.round(total.calories - burned)} kcal
+          </div>
+        )}
         {review.combineAs && <p style={{ margin: "6px 0 0" }}>“{review.combineAs}”</p>}
         {review.notes && <p className="small" style={{ margin: "6px 0 0" }}>{review.notes}</p>}
         {review.feedback && <FeedbackView feedback={review.feedback} />}
@@ -757,6 +662,7 @@ function ReviewPanel({
         )}
       </section>
 
+      {hasFood && (
       <section className="card stack">
         {!manual && (
           <>
@@ -808,9 +714,12 @@ function ReviewPanel({
           + Add another item
         </button>
       </section>
+      )}
+
+      {exercises.length > 0 && <ExerciseEditor items={exercises} onChange={(items) => setReview({ ...review, exercises: items })} />}
 
       <section className="card stack">
-        {multiMeal ? (
+        {!hasFood ? null : multiMeal ? (
           <p className="small muted" style={{ margin: 0 }}>
             Logs {entryCount} {entryCount === 1 ? "entry" : "entries"}, one per dish, under the meal chosen on each item.
           </p>
@@ -823,8 +732,16 @@ function ReviewPanel({
         </label>
         )}
         <div className="row">
+          {!hasFood && (
+            <button className="grow" onClick={() => setReview({ ...review, drafts: [draft("", "1 serving", EMPTY_NUTRIENTS)] })}>+ Add food</button>
+          )}
+          {exercises.length === 0 && (
+            <button className="grow" onClick={() => setReview({ ...review, exercises: [blankExercise()] })}>+ Add exercise</button>
+          )}
+        </div>
+        <div className="row">
           <button className="grow" onClick={onBack}>Back</button>
-          <button className="primary grow" onClick={onSave} disabled={!review.drafts.some((d) => d.include && (d.name.trim() || d.nutrients.calories > 0))}>
+          <button className="primary grow" onClick={onSave} disabled={!canLog}>
             Log it
           </button>
         </div>

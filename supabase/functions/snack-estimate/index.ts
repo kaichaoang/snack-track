@@ -5,9 +5,9 @@
 // Provider: Claude when the ANTHROPIC_API_KEY secret is set, otherwise Gemini
 // (GEMINI_API_KEY). The app doesn't know or care which one answered.
 //
-// Request:  POST { token, description, photo?: { data: base64, mimeType } }  (meal)
-//           POST { token, description, mode: "exercise", weightKg }          (exercise)
-// Response: { estimate, sources[] } for a meal, { exercise } for exercise, or { error }
+// Request:  POST { token, description, weightKg, photo?: { data: base64, mimeType } }  (food and/or exercise)
+//           POST { token, description, mode: "exercise", weightKg }                    (exercise only, older app versions)
+// Response: { estimate, sources[] } (estimate may include "exercises"), { exercise } for mode "exercise", or { error }
 
 import Anthropic from "npm:@anthropic-ai/sdk@1.3.0";
 
@@ -31,10 +31,11 @@ const SYSTEM = `You estimate the nutrition of meals for a person in Singapore wh
    - When a figure could fall in a range, use the upper end of the range.
    - Even with official figures, round up rather than down.
    Round calories up to the nearest 5 kcal.
-5. Give short, specific feedback for the weight-loss goal: what is good about the meal, and what is not good together with exactly which food or ingredient causes it (e.g. issue "High sodium", cause "the soup broth and chilli sauce"). If the food spans more than one meal, give this feedback per meal in "mealFeedback" (keys "breakfast", "lunch", "dinner", "snack") and leave "feedback" empty.
+5. If the person also mentions exercise, estimate the calories it burned in "exercises": one entry per activity with its duration, counting only calories ABOVE resting ((MET - 1) x body weight in kg x hours), assuming moderate effort unless told otherwise, using the lower end of any range and rounding down to the nearest 5. Leave "exercises" empty if there is no exercise, and "items" empty if there is only exercise.
+6. Give short, specific feedback for the weight-loss goal: what is good about the meal, and what is not good together with exactly which food or ingredient causes it (e.g. issue "High sodium", cause "the soup broth and chilli sauce"). If the food spans more than one meal, give this feedback per meal in "mealFeedback" (keys "breakfast", "lunch", "dinner", "snack") and leave "feedback" empty.
 
 Reply with ONLY a JSON object, no other text, in exactly this shape:
-{"mealName": string, "confidence": "high"|"medium"|"low", "notes": string (one or two plain-language sentences on what you assumed; do not mention tools, search or models), "items": [{"name": string, "portion": string (with approximate grams), "basis": "published"|"database"|"estimate", "dish": string, "meal": "breakfast"|"lunch"|"dinner"|"snack", "calories": number, "proteinG": number, "carbsG": number, "fatG": number, "fiberG": number, "sugarG": number, "sodiumMg": number, "saturatedFatG": number}], "feedback": {"good": [string], "bad": [{"issue": string, "cause": string}]}, "mealFeedback": {"<meal>": {"good": [string], "bad": [{"issue": string, "cause": string}]}}}
+{"mealName": string, "confidence": "high"|"medium"|"low", "notes": string (one or two plain-language sentences on what you assumed; do not mention tools, search or models), "items": [{"name": string, "portion": string (with approximate grams), "basis": "published"|"database"|"estimate", "dish": string, "meal": "breakfast"|"lunch"|"dinner"|"snack", "calories": number, "proteinG": number, "carbsG": number, "fatG": number, "fiberG": number, "sugarG": number, "sodiumMg": number, "saturatedFatG": number}], "feedback": {"good": [string], "bad": [{"issue": string, "cause": string}]}, "mealFeedback": {"<meal>": {"good": [string], "bad": [{"issue": string, "cause": string}]}}, "exercises": [{"name": string, "duration": string, "calories": number}]}
 Use "published" only for figures from the restaurant/brand itself. Use "high" confidence only when official figures matched the exact item and portion.`;
 
 const EXERCISE_SYSTEM = `You estimate calories burned by exercise for a person in Singapore tracking a calorie deficit. Over-counting burn quietly cancels a deficit, so be conservative.
@@ -83,14 +84,14 @@ async function beginCall(token: string): Promise<void> {
   }
 }
 
-function userText(description: string, photo?: Photo): string {
+function userText(description: string, weightKg: number, photo?: Photo): string {
   const when = new Date().toLocaleString("en-SG", {
     timeZone: "Asia/Singapore", weekday: "long", day: "numeric", month: "long", hour: "numeric", minute: "2-digit",
   });
   const body = description.trim()
-    ? `What I ate: ${description.trim()}${photo ? "\n(The photo shows the meal.)" : ""}`
+    ? `What I ate (and any exercise): ${description.trim()}${photo ? "\n(The photo shows the meal.)" : ""}`
     : "Estimate the meal in the photo.";
-  return `${body}\n(Logged ${when}, Singapore time.)`;
+  return `${body}\n(Logged ${when}, Singapore time. My weight: ${weightKg} kg.)`;
 }
 
 // ---------------------------------------------------------------- Claude
@@ -262,7 +263,7 @@ Deno.serve(async (req) => {
       ? body.photo
       : undefined;
     if (!token) throw new UserError("Please sign in to use AI estimates.", 401);
-    if (!description.trim() && !photo) throw new UserError(exercise ? "Describe your exercise." : "Describe the meal or add a photo.");
+    if (!description.trim() && !photo) throw new UserError(exercise ? "Describe your exercise." : "Describe what you ate or did, or add a photo.");
     if (photo && photo.data.length > 7_000_000) throw new UserError("That photo is too large.");
 
     await beginCall(token);
@@ -270,10 +271,9 @@ Deno.serve(async (req) => {
     const claudeKey = Deno.env.get("ANTHROPIC_API_KEY");
     const geminiKey = Deno.env.get("GEMINI_API_KEY");
     const kg = Number(body?.weightKg);
+    const weightKg = Number.isFinite(kg) && kg > 20 ? Math.round(kg) : 70;
     const system = exercise ? EXERCISE_SYSTEM : SYSTEM;
-    const text0 = exercise
-      ? `Exercise: ${description.trim()}\nMy weight: ${Number.isFinite(kg) && kg > 20 ? Math.round(kg) : 70} kg.`
-      : userText(description, photo);
+    const text0 = exercise ? `Exercise: ${description.trim()}\nMy weight: ${weightKg} kg.` : userText(description, weightKg, photo);
     let result: Result;
     if (claudeKey) result = await withClaude(claudeKey, system, text0, exercise ? undefined : photo);
     else if (geminiKey) result = await withGemini(geminiKey, system, text0, exercise ? undefined : photo);

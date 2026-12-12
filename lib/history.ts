@@ -15,12 +15,13 @@ const norm = (s: string) => s.toLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g
  * Past items matching every word of `query` (in the name or portion), most
  * recently logged first. An empty query gives the most recent items.
  */
-export function searchHistory(entries: FoodEntry[], query: string, kind: "food" | "exercise" = "food"): PastItem[] {
+/** `kind` limits it to food or exercise; leave it out for both. */
+export function searchHistory(entries: FoodEntry[], query: string, kind?: "food" | "exercise"): PastItem[] {
   const words = norm(query).split(/\s+/).filter(Boolean);
   const byKey = new Map<string, PastItem>();
   for (const e of [...entries].sort((a, b) => b.createdAt - a.createdAt)) {
-    if ((e.kind ?? "food") !== kind) continue;
-    const key = `${e.name.trim()}|${e.portion.trim()}`.toLowerCase();
+    if (kind && (e.kind ?? "food") !== kind) continue;
+    const key = `${e.kind ?? "food"}|${e.name.trim()}|${e.portion.trim()}`.toLowerCase();
     const seen = byKey.get(key);
     if (seen) {
       seen.count++;

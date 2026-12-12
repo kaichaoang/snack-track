@@ -25,7 +25,10 @@ test("exercise prompt and reply", () => {
 });
 
 test("one paste box tells meal and exercise replies apart", () => {
-  assert.equal(parseAnyReply('```json\n{"exercises":[{"name":"Run","duration":"30 min","calories":300}]}\n```').kind, "exercise");
-  assert.equal(parseAnyReply('{"items":[{"name":"Laksa","calories":600}]}').kind, "food");
+  const ex = parseAnyReply('```json\n{"exercises":[{"name":"Run","duration":"30 min","calories":300}]}\n```');
+  assert.deepEqual(ex.items, []);
+  assert.equal(ex.exercises?.[0].calories, 300);
+  assert.equal(ex.mealName, "Exercise");
+  assert.equal(parseAnyReply('{"items":[{"name":"Laksa","calories":600}]}').exercises, undefined);
   assert.throws(() => parseAnyReply("hello"), /Couldn't find/);
 });

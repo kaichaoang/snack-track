@@ -6,7 +6,7 @@
 import type { Nutrients } from "./nutrition.ts";
 import type { MealSlot, Source } from "./store.ts";
 import { SUPABASE_KEY, SUPABASE_URL } from "./config.ts";
-import { parseExercise, type ExerciseEstimate } from "./exercise.ts";
+import { parseExerciseItems, type ExerciseItem } from "./exercise.ts";
 
 export interface AiItem {
   name: string;
@@ -48,6 +48,8 @@ export interface AiEstimate {
   feedback?: Feedback;
   /** Per-meal feedback when the description covered several meals. */
   mealFeedback?: Partial<Record<MealSlot, Feedback>>;
+  /** Exercise mentioned alongside the food (net kcal burned above resting). */
+  exercises?: ExerciseItem[];
 }
 
 export interface Photo {
@@ -64,7 +66,11 @@ function num(v: unknown): number {
 export function parseEstimate(raw: unknown): Omit<AiEstimate, "sources"> {
   if (!raw || typeof raw !== "object") throw new Error("Couldn't estimate that. Try adding more detail.");
   const r = raw as Record<string, unknown>;
-  const items: AiItem[] = (Array.isArray(r.items) ? r.items : []).map((it: Record<string, unknown>) => ({
+  // Template rows left blank (no name, no calories) are skipped.
+  const rawItems = (Array.isArray(r.items) ? r.items : []).filter(
+    (it: Record<string, unknown>) => it && (String(it.name ?? "").trim() || num(it.calories) > 0),
+  );
+  const items: AiItem[] = rawItems.map((it: Record<string, unknown>) => ({
     name: String(it.name ?? "Food"),
     portion: String(it.portion ?? "1 serving"),
     basis: it.basis === "published" || it.basis === "database" ? it.basis : "estimate",
@@ -81,7 +87,8 @@ export function parseEstimate(raw: unknown): Omit<AiEstimate, "sources"> {
       saturatedFatG: num(it.saturatedFatG),
     },
   }));
-  if (items.length === 0) throw new Error("Couldn't identify any food. Add more detail.");
+  const exercises = parseExerciseItems(r.exercises);
+  if (items.length === 0 && exercises.length === 0) throw new Error("Couldn't identify any food or exercise. Add more detail.");
   const confidence = r.confidence === "high" || r.confidence === "low" ? r.confidence : "medium";
   const mealFeedback: Partial<Record<MealSlot, Feedback>> = {};
   const rawMealFeedback = r.mealFeedback ?? (r.feedback as Record<string, unknown> | undefined)?.mealFeedback;
@@ -93,22 +100,23 @@ export function parseEstimate(raw: unknown): Omit<AiEstimate, "sources"> {
     }
   }
   return {
-    mealName: String(r.mealName ?? "Meal"),
+    mealName: String(r.mealName || (items.length ? "Meal" : "Exercise")),
     confidence,
     notes: String(r.notes ?? ""),
     items,
     feedback: parseFeedback(r.feedback),
     mealFeedback: Object.keys(mealFeedback).length ? mealFeedback : undefined,
+    exercises: exercises.length ? exercises : undefined,
   };
 }
 
-export async function estimateMeal(token: string, description: string, photo?: Photo): Promise<AiEstimate> {
+export async function estimateMeal(token: string, description: string, weightKg: number, photo?: Photo): Promise<AiEstimate> {
   let res: Response;
   try {
     res = await fetch(`${SUPABASE_URL}/functions/v1/snack-estimate`, {
       method: "POST",
       headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ token, description, photo }),
+      body: JSON.stringify({ token, description, weightKg, photo }),
     });
   } catch {
     throw new Error("You're offline. Log it manually for now.");
@@ -118,30 +126,14 @@ export async function estimateMeal(token: string, description: string, photo?: P
   return { ...parseEstimate(body.estimate), sources: Array.isArray(body.sources) ? body.sources : [] };
 }
 
-export async function estimateExercise(token: string, description: string, weightKg: number): Promise<ExerciseEstimate> {
-  let res: Response;
-  try {
-    res = await fetch(`${SUPABASE_URL}/functions/v1/snack-estimate`, {
-      method: "POST",
-      headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ token, description, mode: "exercise", weightKg }),
-    });
-  } catch {
-    throw new Error("You're offline. Log it manually for now.");
-  }
-  const body = (await res.json().catch(() => null)) as { exercise?: unknown; error?: string } | null;
-  if (!res.ok || !body || body.error) throw new Error(body?.error ?? "Couldn't estimate that. Try again, or log manually.");
-  return parseExercise(body.exercise);
-}
-
 // ---------------------------------------------------------------- Ask Claude (copy & paste)
 
 /** A ready-to-send prompt for the Claude app, built from the user's description. */
-export function claudePrompt(description: string, now: Date = new Date()): string {
+export function claudePrompt(description: string, now: Date = new Date(), weightKg = 70): string {
   const when = now.toLocaleString("en-SG", { weekday: "long", day: "numeric", month: "long", hour: "numeric", minute: "2-digit" });
-  return `I'm in Singapore, logging food for a calorie-deficit weight-loss plan. It's ${when} as I log this. Please estimate the nutrition of what I ate:
+  return `I'm in Singapore, logging food and exercise for a calorie-deficit weight-loss plan. I weigh about ${Math.round(weightKg)} kg. It's ${when} as I log this. Please estimate the nutrition of what I ate, and the calories burned by any exercise I mention:
 
-"${description.trim() || "(describe what you ate here)"}"
+"${description.trim() || "(describe what you ate and any exercise here)"}"
 
 How to estimate:
 - Split each dish into its parts (e.g. fish, vegetables, broth, rice, sauce).
@@ -151,13 +143,20 @@ How to estimate:
 - Apply my wording literally: "less rice" ≈ half the usual portion, "a little" ≈ a third, "some soup" ≈ half the bowl, "no X" = none, "extra X" ≈ 1.5×.
 - Err on the high side: assume generous Singapore portions, count cooking oil, sauces and dressings even if I didn't mention them, assume drinks are sweetened unless I say kosong / no sugar, and use the upper end of any range.
 
+Exercise (only if I mention any; otherwise leave "exercises" empty, and leave "items" empty if I only mention exercise):
+- One entry per activity, with its duration.
+- Count only the calories burned ABOVE resting (my resting burn is already in my maintenance calories).
+- Be conservative: fitness trackers and machines overestimate, so use the lower end of any range, assume moderate effort unless I say otherwise, and round down to the nearest 5.
+
 Also tell me, briefly and specifically for my weight-loss goal: what's good about this meal, and what's not good together with exactly which food or ingredient is causing it (e.g. high sodium → the soup broth and chilli sauce; lots of saturated fat → the fried shallots and pork lard). If what I ate spans more than one meal, give this feedback separately for each meal in "mealFeedback" (keys "breakfast", "lunch", "dinner", "snack") instead of "feedback".
 
 Give a short breakdown, then end your reply with this JSON block exactly (numbers only, calories rounded up to the nearest 5):
 
 \`\`\`json
-{"mealName": "", "confidence": "high|medium|low", "notes": "", "items": [{"name": "", "portion": "", "basis": "published|database|estimate", "dish": "", "meal": "breakfast|lunch|dinner|snack", "calories": 0, "proteinG": 0, "carbsG": 0, "fatG": 0, "fiberG": 0, "sugarG": 0, "sodiumMg": 0, "saturatedFatG": 0}], "feedback": {"good": [""], "bad": [{"issue": "", "cause": ""}]}, "mealFeedback": {}}
-\`\`\``;
+{"mealName": "", "confidence": "high|medium|low", "notes": "", "items": [{"name": "", "portion": "", "basis": "published|database|estimate", "dish": "", "meal": "breakfast|lunch|dinner|snack", "calories": 0, "proteinG": 0, "carbsG": 0, "fatG": 0, "fiberG": 0, "sugarG": 0, "sodiumMg": 0, "saturatedFatG": 0}], "feedback": {"good": [""], "bad": [{"issue": "", "cause": ""}]}, "mealFeedback": {}, "exercises": [{"name": "", "duration": "", "calories": 0}]}
+\`\`\`
+
+Food goes in "items" and exercise goes in "exercises", both in this one block.`;
 }
 
 /** Opens Claude with the prompt filled in (falls back to the clipboard copy if the app ignores it). */
@@ -234,25 +233,5 @@ export function parseClaudeReply(reply: string): Omit<AiEstimate, "sources"> {
   throw new Error("Couldn't find the numbers in that reply. Copy Claude's whole answer, including the block at the end.");
 }
 
-export type PastedReply =
-  | { kind: "food"; estimate: Omit<AiEstimate, "sources"> }
-  | { kind: "exercise"; estimate: ExerciseEstimate };
-
-/** A pasted Claude reply may be a meal estimate or an exercise estimate. */
-export function parseAnyReply(reply: string): PastedReply {
-  for (const obj of jsonObjects(reply)) {
-    if (obj && typeof obj === "object" && "exercises" in obj) {
-      try {
-        return { kind: "exercise", estimate: parseExercise(obj) };
-      } catch {
-        // fall through
-      }
-    }
-    try {
-      return { kind: "food", estimate: parseEstimate(obj) };
-    } catch {
-      // try the next block
-    }
-  }
-  throw new Error("Couldn't find the numbers in that reply. Copy Claude's whole answer, including the block at the end.");
-}
+/** A pasted reply may hold food, exercise or both; old exercise-only replies still work. */
+export const parseAnyReply = parseClaudeReply;

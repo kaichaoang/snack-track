@@ -87,15 +87,20 @@ Give a short explanation, then end your reply with this JSON block exactly (calo
 \`\`\``;
 }
 
-export function parseExercise(raw: unknown): ExerciseEstimate {
-  const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-  const items = (Array.isArray(r.exercises) ? r.exercises : [])
+/** The "exercises" list from a reply (empty when there is none). */
+export function parseExerciseItems(list: unknown): ExerciseItem[] {
+  return (Array.isArray(list) ? list : [])
     .map((x: Record<string, unknown>) => ({
       name: String(x?.name ?? "").trim() || "Exercise",
       duration: String(x?.duration ?? "").trim(),
       calories: Math.max(0, Math.round(Number(x?.calories) || 0)),
     }))
     .filter((x) => x.calories > 0 || x.duration);
+}
+
+export function parseExercise(raw: unknown): ExerciseEstimate {
+  const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const items = parseExerciseItems(r.exercises);
   if (items.length === 0) throw new Error("Couldn't find any exercise in that reply.");
   return { items, notes: String(r.notes ?? "") };
 }
