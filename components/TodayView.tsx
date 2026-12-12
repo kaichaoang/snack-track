@@ -157,6 +157,8 @@ export function TodayView({
         </div>
       </section>
 
+      <button className="primary block" style={{ marginBottom: 12 }} onClick={onAdd}>+ Add</button>
+
       <section className="card stack">
         <h2>Nutrients</h2>
         <MacroBar label="Protein" value={total.proteinG} goal={t.proteinG} unit="g" color="var(--protein)" />
@@ -174,11 +176,8 @@ export function TodayView({
       </section>
 
       <section className="card">
-        <div className="row between">
-          <h2 style={{ margin: 0 }}>Food log</h2>
-          <button className="primary" onClick={onAdd}>+ Add food</button>
-        </div>
-        {day.length === 0 && <p className="muted small">Nothing logged yet. Add your next meal.</p>}
+        <h2 style={{ margin: 0 }}>Food log</h2>
+        {day.length === 0 && <p className="muted small" style={{ marginBottom: 0 }}>Nothing logged yet.</p>}
         {MEAL_SLOTS.map((slot) => {
           const items = day.filter((e) => e.meal === slot).sort((a, b) => a.createdAt - b.createdAt);
           if (items.length === 0) return null;
@@ -240,10 +239,9 @@ export function TodayView({
       <section className="card">
         <div className="row between">
           <h2 style={{ margin: 0 }}>Exercise</h2>
-          <button className="primary" onClick={onAdd}>+ Add exercise</button>
+          {burned > 0 && <span className="num muted">−{Math.round(burned)} kcal</span>}
         </div>
         {workouts.length === 0 && <p className="muted small" style={{ marginBottom: 0 }}>No exercise logged.</p>}
-        {burned > 0 && <div className="small muted num" style={{ marginTop: 4 }}>−{Math.round(burned)} kcal burned</div>}
         {workouts.map((e) =>
           e.id === editingId ? (
             <ExerciseEdit
